@@ -31,11 +31,11 @@ object LmReranker {
     const val ENABLED = true
 
     /** Only the first this many candidates are reranked. */
-    const val MAX_CANDIDATES = 9
+    const val MAX_CANDIDATES = 8
 
     private const val MODEL_ASSET = "ime-lm/ime-lm-w8.onnx"
     private const val VOCAB_ASSET = "ime-lm/vocab.json"
-    private const val MAX_CONTEXT_CHARS = 64
+    private const val MAX_CONTEXT_CHARS = 24
     private const val UNK_ID = 3L
     private const val PAD_ID = 0L
 
