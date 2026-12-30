@@ -586,11 +586,9 @@ class Rime :
         for (display in 0 until head) {
             reordered[display] = candidates.candidates[order[display]].copy(label = labels[display])
         }
-        val newHighlighted = if (candidates.highlighted in 0 until head) {
-            order.indexOf(candidates.highlighted)
-        } else {
-            candidates.highlighted
-        }
+        // The LM's top pick becomes the highlighted candidate, so space
+        // selection and the visual highlight agree with the display order.
+        val newHighlighted = 0
         lmDisplayToOriginal = order
         lmHighlightedDisplay = newHighlighted
         val newCandidates = when (candidates) {
