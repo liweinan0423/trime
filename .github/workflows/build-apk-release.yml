@@ -1,0 +1,115 @@
+# SPDX-FileCopyrightText: 2026 Weinan
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: Build APK Release
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  BUILD_ABI: arm64-v8a
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Fetch source code
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Determine release tag
+        id: tag
+        shell: bash
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=v0.1.0-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: "temurin"
+          java-version: 25
+          cache: 'gradle'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+
+      - name: Install CMake
+        shell: bash
+        run: |
+          CMAKE_VERSION=$(make cmake-version | cut -d= -f2)
+          echo "cmake version: $CMAKE_VERSION"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "cmake;$CMAKE_VERSION" > /dev/null
+
+      - name: Download LM model from ime-lm-zh release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.MODEL_REPO_TOKEN }}
+        run: |
+          mkdir -p app/src/main/assets/ime-lm
+          gh release download v1.0 \
+            --repo liweinan0423/ime-lm-zh \
+            --pattern 'ime-lm-w8.onnx' \
+            --dir app/src/main/assets/ime-lm \
+            --clobber
+          ls -lh app/src/main/assets/ime-lm/
+
+      - name: Calculate JNI cache hash
+        id: cache-hash
+        run: ./gradlew :app:calculateNativeCacheHash
+
+      - name: Fetch JNI cache
+        uses: actions/cache@v6
+        id: jni-cache
+        with:
+          path: "app/prebuilt"
+          key: ${{ runner.os }}-trime-jni-debug-${{ steps.cache-hash.outputs.native-cache-hash }}
+
+      - name: Build debug APK (arm64-v8a)
+        run: make debug
+
+      - name: Add JNI cache
+        if: ${{ !steps.jni-cache.outputs.cache-hit }}
+        shell: bash
+        run: cp -R app/build/intermediates/merged_native_libs/debug/mergeDebugNativeLibs/out/lib app/prebuilt
+
+      - name: Rename APK
+        id: apk
+        shell: bash
+        run: |
+          APK=$(ls app/build/outputs/apk/debug/*arm64-v8a-*.apk | head -n 1)
+          echo "built: $APK"
+          OUT="trime-ime-lm-${{ steps.tag.outputs.tag }}.apk"
+          cp "$APK" "$OUT"
+          ls -lh "$OUT"
+          echo "path=$OUT" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "${{ steps.apk.outputs.path }}" --clobber
+          else
+            gh release create "$TAG" "${{ steps.apk.outputs.path }}" \
+              --title "Trime·小模型 $TAG" \
+              --notes "Trime with self-trained LM candidate reranking (ime-lm-zh v1.0 model, arm64-v8a debug APK)."
+          fi
+
+      - name: Stop Gradle daemon
+        if: always()
+        run: ./gradlew --stop

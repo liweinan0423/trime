@@ -23,7 +23,7 @@ android {
     buildToolsVersion = "37.0.0"
 
     defaultConfig {
-        applicationId = "com.osfans.trime"
+        applicationId = "com.osfans.trime.imelm"
         minSdk = 26
         targetSdk = 37
         versionCode = 20270101
@@ -155,6 +155,7 @@ dependencies {
     implementation(libs.flexbox)
     implementation(libs.bravh)
     implementation(libs.timber)
+    implementation(libs.onnxruntime.android)
     implementation(libs.acra.core)
     implementation(libs.xxpermissions)
     implementation(libs.kodein.di)

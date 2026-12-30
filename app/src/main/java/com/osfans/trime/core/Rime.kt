@@ -11,6 +11,7 @@ import com.osfans.trime.core.data.UserDataManager
 import com.osfans.trime.data.opencc.OpenCCDictManager
 import com.osfans.trime.data.prefs.AppPrefs
 import com.osfans.trime.ime.core.InlinePreeditMode
+import com.osfans.trime.ime.lm.LmReranker
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -99,6 +100,24 @@ class Rime :
     private var isNullInputType = true
     private var lastAsciiTipsText = ""
     private var pagingMode = false
+
+    // LM reranking state: display index -> original librime index for the
+    // first [LmReranker.MAX_CANDIDATES] candidates of the latest response.
+    // Identity (empty) when the last response was not reranked.
+    @Volatile
+    private var lmDisplayToOriginal: IntArray = intArrayOf()
+
+    @Volatile
+    private var lmCandidateCount = 0
+
+    @Volatile
+    private var lmHighlightedDisplay = 0
+
+    @Volatile
+    private var lmMappingIsBulk = false
+
+    /** Recently committed text, used as LM context (last 128 chars). */
+    private val lmContextBuffer = StringBuilder()
 
     init {
         if (lifecycle.currentState != RimeLifecycle.State.STOPPED) {
@@ -235,12 +254,16 @@ class Rime :
     }
 
     override suspend fun selectCandidate(idx: Int, global: Boolean): Boolean = withInputSession(false) {
-        selectRimeCandidate(idx, global).also { emitResponse() }
+        selectRimeCandidate(lmMapIndex(idx), global).also { emitResponse() }
     }
 
     override suspend fun deleteCandidate(idx: Int, global: Boolean): Boolean = withInputSession(false) {
-        deleteRimeCandidate(idx, global).also { emitResponse() }
+        deleteRimeCandidate(lmMapIndex(idx), global).also { emitResponse() }
     }
+
+    /** Maps a displayed candidate index back to the original librime index. */
+    private fun lmMapIndex(displayIdx: Int): Int =
+        lmDisplayToOriginal.getOrElse(displayIdx) { displayIdx }
 
     override suspend fun changeCandidatePage(backward: Boolean): Boolean = withInputSession(false) {
         changeRimeCandidatePage(backward).also { emitResponse() }
@@ -327,7 +350,22 @@ class Rime :
         startIndex: Int,
         limit: Int,
     ): Array<CandidateProto> = withInputSession(emptyArray()) {
-        getRimeCandidates(startIndex, limit)
+        val candidates = getRimeCandidates(startIndex, limit)
+        // Keep the unrolled list consistent with the reranked candidate bar:
+        // permute the head the same way when reading from the start.
+        val mapping = lmDisplayToOriginal
+        if (startIndex == 0 && lmMappingIsBulk && mapping.isNotEmpty()) {
+            val head = minOf(mapping.size, candidates.size)
+            val labels = Array(head) { candidates[it].label }
+            val permuted = candidates.copyOf()
+            for (display in 0 until head) {
+                val original = mapping[display]
+                permuted[display] = candidates[original].copy(label = labels[display])
+            }
+            permuted
+        } else {
+            candidates
+        }
     }
 
     override suspend fun setCandidatePagingMode(enabled: Boolean) = withInputSession(Unit) {
@@ -461,6 +499,26 @@ class Rime :
     }
 
     private fun processKeyInner(value: Int, modifiers: Int, isVirtual: Boolean): Boolean {
+        // LM reranking: space / digit keys must select the *displayed*
+        // candidate, not librime's original one. Intercept only when the
+        // displayed order actually differs and a menu is showing; otherwise
+        // let librime handle the key as usual.
+        if (modifiers == 0 && lmDisplayToOriginal.isNotEmpty() && lmCandidateCount > 0) {
+            val displayIdx = when {
+                value == XK_SPACE && lmHighlightedDisplay == 0 -> 0
+                value in XK_1..XK_9 -> value - XK_1
+                else -> -1
+            }
+            if (displayIdx in 0 until lmCandidateCount) {
+                val originalIdx = lmMapIndex(displayIdx)
+                if (originalIdx != displayIdx) {
+                    lastAsciiTipsText = asciiTipsText(getRimeStatus())
+                    val handled = selectRimeCandidate(originalIdx, false)
+                    emitResponse()
+                    return handled
+                }
+            }
+        }
         lastAsciiTipsText = asciiTipsText(getRimeStatus())
         val handled = processRimeKey(value, modifiers)
         emitResponse()
@@ -483,8 +541,16 @@ class Rime :
     }
 
     private fun emitResponse(commit: CommitProto? = null) {
-        val response = getRimeResponse(pagingMode)
-        handleRimeMessage(4, arrayOf(commit ?: response.commit))
+        val rawResponse = getRimeResponse(pagingMode)
+        val effectiveCommit = commit ?: rawResponse.commit
+        effectiveCommit.text?.takeIf { it.isNotEmpty() }?.let { text ->
+            lmContextBuffer.append(text)
+            if (lmContextBuffer.length > 128) {
+                lmContextBuffer.delete(0, lmContextBuffer.length - 128)
+            }
+        }
+        val response = lmRerankResponse(rawResponse)
+        handleRimeMessage(4, arrayOf(effectiveCommit))
         handlePreedit(response.composition)
         if (response.composition.length <= 0 && lastAsciiTipsText != asciiTipsText(response.status)) {
             showAsciiSwitchTips(response.status)
@@ -494,6 +560,44 @@ class Rime :
             is Candidates.Bulk -> handleRimeMessage(9, arrayOf(candidates))
         }
         handleRimeMessage(8, arrayOf(response.status))
+    }
+
+    /**
+     * Reorders the first [LmReranker.MAX_CANDIDATES] candidates of [response]
+     * by LM score given the recently committed text as context. Runs on the
+     * rime dispatcher thread (off the UI thread); falls back to the original
+     * order whenever the model is not ready or inference fails.
+     */
+    private fun lmRerankResponse(response: RimeResponse): RimeResponse {
+        val candidates = response.candidates
+        lmCandidateCount = candidates.candidates.size
+        lmHighlightedDisplay = candidates.highlighted
+        lmMappingIsBulk = candidates is Candidates.Bulk
+        lmDisplayToOriginal = intArrayOf()
+        if (!LmReranker.ENABLED || response.status.isAsciiMode) return response
+        LmReranker.ensureLoaded(lifecycleScope)
+        if (!LmReranker.isReady) return response
+        val texts = candidates.candidates.map { it.text }
+        val order = LmReranker.rerank(lmContextBuffer.toString(), texts) ?: return response
+        if (order.indices.all { order[it] == it }) return response
+        val head = order.size
+        val labels = Array(head) { candidates.candidates[it].label }
+        val reordered = candidates.candidates.copyOf()
+        for (display in 0 until head) {
+            reordered[display] = candidates.candidates[order[display]].copy(label = labels[display])
+        }
+        val newHighlighted = if (candidates.highlighted in 0 until head) {
+            order.indexOf(candidates.highlighted)
+        } else {
+            candidates.highlighted
+        }
+        lmDisplayToOriginal = order
+        lmHighlightedDisplay = newHighlighted
+        val newCandidates = when (candidates) {
+            is Candidates.Paged -> candidates.copy(candidates = reordered, highlighted = newHighlighted)
+            is Candidates.Bulk -> candidates.copy(candidates = reordered, highlighted = newHighlighted)
+        }
+        return response.copy(candidates = newCandidates)
     }
 
     private fun handlePreedit(composition: CompositionProto) {
@@ -639,6 +743,13 @@ class Rime :
     companion object {
         /** `SessionPool::kActivateCreated` */
         private const val SESSION_CREATED = 2
+
+        /** X11 keysym for space, as passed to librime. */
+        private const val XK_SPACE = 0x20
+
+        /** X11 keysyms for digit keys '1'..'9' are their ASCII codes. */
+        private const val XK_1 = 0x31
+        private const val XK_9 = 0x39
 
         private const val ASCII_MODE = "ascii_mode"
 

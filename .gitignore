@@ -481,3 +481,6 @@ app/src/main/jni/boost/
 # kotlin
 .kotlin
 
+
+# LM model binary is downloaded in CI, not committed
+app/src/main/assets/ime-lm/*.onnx
