@@ -41,17 +41,14 @@ jobs:
           java-version: 25
           cache: 'gradle'
 
+      - name: Get CMake version
+        id: cmake
+        run: make cmake-version >> "$GITHUB_OUTPUT"
+
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
         with:
-          packages: 'platform-tools'
-
-      - name: Install CMake
-        shell: bash
-        run: |
-          CMAKE_VERSION=$(make cmake-version | cut -d= -f2)
-          echo "cmake version: $CMAKE_VERSION"
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "cmake;$CMAKE_VERSION" > /dev/null
+          packages: 'platform-tools cmake;${{ steps.cmake.outputs.cmake-version }}'
 
       - name: Download LM model from ime-lm-zh release
         shell: bash
